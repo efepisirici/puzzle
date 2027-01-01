@@ -15,14 +15,19 @@ button{background:#4f8cff;color:#fff;font-weight:600;margin-top:12px}
 #game{display:none;position:fixed;inset:0;flex-direction:column}
 #bar{display:flex;gap:6px;align-items:center;padding:8px;background:#262c3b;font-size:14px;flex-wrap:wrap}
 #bar button{width:auto;margin:0;padding:8px 12px;background:#3a4258}
-#bar span{flex:1;min-width:120px}
+#bar>span{flex:1;min-width:150px}
+.dot{display:inline-block;width:11px;height:11px;border-radius:50%;margin-right:3px;vertical-align:middle}
+.dot.me{outline:2px solid #fff}
 #wrap{flex:1;overflow:auto;touch-action:none;background:#3b4256}
 #table{position:relative}
 #frame{position:absolute;border:2px dashed #fff8}
 #ghost{position:absolute;inset:0;background-size:100% 100%;opacity:.12}
 #table canvas{position:absolute;pointer-events:none}
-canvas.held{filter:drop-shadow(0 0 6px #ffd54a)}
+canvas.held{filter:drop-shadow(0 0 7px var(--c,#ffd54a));transition:left .06s linear,top .06s linear}
 canvas.mine{filter:drop-shadow(0 6px 8px #000a)}
+canvas.near{filter:drop-shadow(0 0 9px #3ddc84) drop-shadow(0 0 3px #3ddc84)}
+@keyframes pop{0%{filter:brightness(2)}100%{filter:brightness(1)}}
+canvas.pop{animation:pop .5s}
 #win{display:none;position:fixed;inset:0;background:#000b;z-index:99999;align-items:center;justify-content:center;flex-direction:column;font-size:28px;text-align:center}
 #win button{width:auto;padding:12px 24px}
 </style></head><body>
@@ -46,7 +51,7 @@ canvas.mine{filter:drop-shadow(0 6px 8px #000a)}
 
 <div id="game">
   <div id="bar">
-    <span>Oda: <b id="rc"></b> · <b id="prog">0/0</b> · <b id="players">👥 1</b></span>
+    <span>Oda: <b id="rc"></b> · <b id="prog">0/0</b> · <b id="players"></b> <b id="net">🟢</b></span>
     <button id="share">Davet</button><button id="zo">−</button><button id="zi">+</button><button id="fit">Sığdır</button><button id="pv">Önizleme</button>
   </div>
   <div id="wrap"><div id="table"></div></div>
@@ -56,8 +61,11 @@ canvas.mine{filter:drop-shadow(0 6px 8px #000a)}
 <script>
 const $=id=>document.getElementById(id);
 let ws,st,img,P=[],S=1,me=null,drag=null,pan=null,z=10,TW,TH,fx,fy,pw,ph,pt,lastSend=0,imgData,Hn,Vn;
+let rt=null,noRetry=false,lastMsg=Date.now(),lastDrop=-1;
+const pid=sessionStorage.pid||(sessionStorage.pid=Math.random().toString(36).slice(2,10)+'x');
 const wrap=$('wrap');
 const send=o=>ws&&ws.readyState===1&&ws.send(JSON.stringify(o));
+const col=id=>{let h=0;for(const c of String(id))h=(h*37+c.charCodeAt(0))%360;return 'hsl('+h+',85%,60%)'};
 function rng(a){return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
 
 // ---- Lobi ----
@@ -84,30 +92,82 @@ $('join').onclick=()=>{const c=$('code').value.trim().toUpperCase();if(c)connect
 const q=new URLSearchParams(location.search).get('room');
 if(q){$('code').value=q;connect({t:'join',room:q})}
 
+// ---- Bağlantı (otomatik yeniden bağlanma) ----
+function setNet(ok){$('net').textContent=ok?'🟢':'🔴 yeniden bağlanıyor…'}
 function connect(first){
-  ws=new WebSocket((location.protocol==='https:'?'wss':'ws')+'://'+location.host);
-  ws.onopen=()=>ws.send(JSON.stringify(first));
-  ws.onmessage=e=>handle(JSON.parse(e.data));
-  ws.onclose=()=>{if(st)$('rc').textContent+=' (bağlantı koptu, sayfayı yenile)'};
+  clearTimeout(rt);
+  const w=new WebSocket((location.protocol==='https:'?'wss':'ws')+'://'+location.host);
+  ws=w;
+  w.onopen=()=>{lastMsg=Date.now();w.send(JSON.stringify({...first,pid}))};
+  w.onmessage=e=>handle(JSON.parse(e.data));
+  w.onclose=()=>{
+    if(w!==ws)return;
+    if(st){setNet(0);if(!noRetry)rt=setTimeout(reconnect,1500)}
+  };
 }
+function reconnect(){
+  if(!st||noRetry)return;
+  clearTimeout(rt);lastMsg=Date.now();
+  if(ws){ws.onclose=null;try{ws.close()}catch{}}
+  setNet(0);connect({t:'join',room:st.room});
+}
+setInterval(()=>{
+  if(!st)return;
+  send({t:'ping'});
+  if(Date.now()-lastMsg>30000)reconnect();
+},10000);
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden||!st)return;
+  const t0=Date.now();send({t:'ping'});
+  setTimeout(()=>{if(lastMsg<t0)reconnect()},2500);
+});
 
 // ---- Sunucu mesajları ----
+function showPlayers(ids){
+  $('players').innerHTML=ids.map(id=>'<i class="dot'+(id===me?' me':'')+'" style="background:'+col(id)+'"></i>').join('')+ids.length;
+}
 function handle(m){
-  if(m.t==='err')return alert(m.msg);
-  if(m.t==='state')return start(m);
-  if(m.t==='players')return $('players').textContent='👥 '+m.n;
+  lastMsg=Date.now();
+  if(m.t==='pong')return;
+  if(m.t==='err'){if(st){noRetry=true;setNet(0)}return alert(m.msg)}
+  if(m.t==='state'){setNet(1);return st?sync(m):start(m)}
+  if(m.t==='players')return showPlayers(m.ids);
   if(m.t==='done')return $('win').style.display='flex';
   const p=P[m.id];if(!p)return;
-  if(m.t==='grab'){p.h=m.by;p.z=++z;p.el.style.zIndex=p.z;p.el.classList.add('held')}
-  else if(m.t==='move'){p.x=m.x;p.y=m.y;place(p)}
+  if(m.t==='grab'){
+    p.h=m.by;p.z=++z;p.el.style.zIndex=p.z;
+    p.el.style.setProperty('--c',col(m.by));p.el.classList.add('held');
+  }else if(m.t==='move'){p.x=m.x;p.y=m.y;place(p)}
   else if(m.t==='drop'){
+    const was=p.l;
     p.x=m.x;p.y=m.y;p.l=m.l;p.h=null;
-    p.el.classList.remove('held','mine');
-    if(m.l)p.el.style.zIndex=1;
+    p.el.classList.remove('held','mine','near');
+    if(m.l&&!was){
+      p.z=1;p.el.style.zIndex=1;
+      p.el.style.transition='left .18s ease-out,top .18s ease-out';
+      setTimeout(()=>p.el.style.transition='',250);
+      p.el.classList.add('pop');setTimeout(()=>p.el.classList.remove('pop'),600);
+      if(m.id===lastDrop&&navigator.vibrate)navigator.vibrate(25);
+    }
     place(p);if(drag&&drag.p===p)drag=null;count();
   }
 }
 function count(){$('prog').textContent=P.filter(p=>p.l).length+'/'+P.length}
+
+// ---- Yeniden bağlanınca durumu eşitle ----
+function sync(m){
+  me=m.you;drag=null;pan=null;
+  m.pieces.forEach((q,i)=>{
+    const p=P[i];if(!p)return;
+    p.x=q.x;p.y=q.y;p.l=q.l;p.h=q.h;
+    p.el.classList.remove('held','mine','near');
+    if(q.l){p.z=1;p.el.style.zIndex=1}
+    if(q.h&&q.h!==me){p.el.style.setProperty('--c',col(q.h));p.el.classList.add('held')}
+    place(p);
+  });
+  count();
+  if(P.every(p=>p.l))$('win').style.display='flex';
+}
 
 // ---- Oyun kurulumu ----
 function start(m){
@@ -127,7 +187,8 @@ function build(){
   P=st.pieces.map((q,i)=>{
     const r=Math.floor(i/cols),c=i%cols,el=mk(c,r);
     const p={id:i,x:q.x,y:q.y,l:q.l,h:q.h,el,z:q.l?1:2};
-    el.style.zIndex=p.z;if(q.h)el.classList.add('held');
+    el.style.zIndex=p.z;
+    if(q.h&&q.h!==me){el.style.setProperty('--c',col(q.h));el.classList.add('held')}
     table.appendChild(el);return p;
   });
   const fitAll=Math.min(wrap.clientWidth/TW,wrap.clientHeight/TH);
@@ -135,6 +196,7 @@ function build(){
   S=Math.max(fitAll,Math.min(frameFit,1)*.7);
   layout();count();
   wrap.scrollLeft=(TW*S-wrap.clientWidth)/2;wrap.scrollTop=(TH*S-wrap.clientHeight)/2;
+  if(P.every(p=>p.l))$('win').style.display='flex';
 }
 function edge(x,x0,y0,x1,y1,o,t){
   if(!o)return x.lineTo(x1,y1);
@@ -196,9 +258,15 @@ function pick(x,y){
   }
 }
 const pos=e=>{const R=$('table').getBoundingClientRect();return[(e.clientX-R.left)/S,(e.clientY-R.top)/S]};
+const isNear=p=>{
+  const tx=fx+(p.id%st.cols)*pw,ty=fy+Math.floor(p.id/st.cols)*ph;
+  return Math.hypot(p.x-tx,p.y-ty)<Math.min(pw,ph)*.5;
+};
 wrap.onpointerdown=e=>{
   if(!st)return;
-  const [lx,ly]=pos(e),p=pick(lx,ly);
+  const [lx,ly]=pos(e);
+  const connected=ws&&ws.readyState===1;
+  const p=connected?pick(lx,ly):null;
   if(p){
     drag={p,dx:lx-p.x,dy:ly-p.y};p.h=me;p.z=++z;p.el.style.zIndex=p.z;p.el.classList.add('mine');
     send({t:'grab',id:p.id});
@@ -208,11 +276,12 @@ wrap.onpointerdown=e=>{
 wrap.onpointermove=e=>{
   if(drag){
     const [lx,ly]=pos(e),p=drag.p;p.x=lx-drag.dx;p.y=ly-drag.dy;place(p);
+    p.el.classList.toggle('near',isNear(p));
     const n=Date.now();if(n-lastSend>40){lastSend=n;send({t:'move',id:p.id,x:p.x,y:p.y})}
   }else if(pan){wrap.scrollLeft=pan.l-(e.clientX-pan.x);wrap.scrollTop=pan.t-(e.clientY-pan.y)}
 };
 wrap.onpointerup=wrap.onpointercancel=()=>{
-  if(drag){const p=drag.p;send({t:'drop',id:p.id,x:p.x,y:p.y});drag=null}
+  if(drag){const p=drag.p;lastDrop=p.id;send({t:'drop',id:p.id,x:p.x,y:p.y});p.el.classList.remove('near');drag=null}
   pan=null;
 };
 </script></body></html>
