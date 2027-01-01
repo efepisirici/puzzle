@@ -9,6 +9,7 @@ const rooms={};
 const code=()=>Math.random().toString(36).slice(2,6).toUpperCase();
 const send=(ws,o)=>ws.readyState===1&&ws.send(JSON.stringify(o));
 const bcast=(rm,o,except)=>rm.clients.forEach(c=>c!==except&&send(c,o));
+const players=rm=>({t:'players',ids:[...rm.clients].map(c=>c.id)});
 
 function scatter(W,H,w,h){
   const TW=W*1.8,TH=H*1.8,fx=W*.4,fy=H*.4;let x,y,n=0;
@@ -16,16 +17,28 @@ function scatter(W,H,w,h){
   while(n<60&&x+w>fx&&x<fx+W&&y+h>fy&&y<fy+H);
   return {x,y};
 }
+function release(rm,id){
+  rm.pieces.forEach((p,i)=>{if(p.h===id){p.h=null;bcast(rm,{t:'drop',id:i,x:p.x,y:p.y,l:0})}});
+}
 function join(ws,rm){
+  // aynı oyuncunun eski (kopmuş) bağlantısını temizle
+  for(const c of [...rm.clients]){
+    if(c!==ws&&c.id===ws.id){rm.clients.delete(c);c.room=null;release(rm,c.id);c.terminate()}
+  }
   ws.room=rm;rm.clients.add(ws);clearTimeout(rm.timer);
   send(ws,{t:'state',you:ws.id,room:rm.id,img:rm.img,W:rm.W,H:rm.H,cols:rm.cols,rows:rm.rows,seed:rm.seed,pieces:rm.pieces});
-  bcast(rm,{t:'players',n:rm.clients.size});
+  bcast(rm,players(rm));
 }
 
 wss.on('connection',ws=>{
   ws.id=Math.random().toString(36).slice(2,8);
+  ws.alive=true;
+  ws.on('pong',()=>ws.alive=true);
   ws.on('message',raw=>{
+    ws.alive=true;
     let m;try{m=JSON.parse(raw)}catch{return}
+    if(m.t==='ping')return send(ws,{t:'pong'});
+    if((m.t==='create'||m.t==='join')&&/^\w{4,16}$/.test(String(m.pid)))ws.id=String(m.pid);
     if(m.t==='create'){
       const cols=m.cols|0,rows=m.rows|0,W=+m.W,H=+m.H;
       if(!(cols>=2&&cols<=30&&rows>=2&&rows<=30&&W>0&&H>0&&typeof m.img==='string'&&m.img.startsWith('data:image/')))
@@ -38,7 +51,7 @@ wss.on('connection',ws=>{
     }
     if(m.t==='join'){
       const rm=rooms[String(m.room).toUpperCase()];
-      if(!rm)return send(ws,{t:'err',msg:'Oda bulunamadı'});
+      if(!rm)return send(ws,{t:'err',msg:'Oda bulunamadı (sunucu yeniden başlamış olabilir). Yeni oda oluşturun.'});
       return join(ws,rm);
     }
     const rm=ws.room;if(!rm)return;
@@ -53,7 +66,7 @@ wss.on('connection',ws=>{
         p.h=null;
         const w=rm.W/rm.cols,h=rm.H/rm.rows;
         const tx=rm.W*.4+(id%rm.cols)*w,ty=rm.H*.4+Math.floor(id/rm.cols)*h;
-        if(Math.hypot(p.x-tx,p.y-ty)<Math.min(w,h)*.3){p.x=tx;p.y=ty;p.l=1}
+        if(Math.hypot(p.x-tx,p.y-ty)<Math.min(w,h)*.5){p.x=tx;p.y=ty;p.l=1}
         bcast(rm,{t:'drop',id,x:p.x,y:p.y,l:p.l});
         if(rm.pieces.every(q=>q.l))bcast(rm,{t:'done'});
       }
@@ -62,9 +75,14 @@ wss.on('connection',ws=>{
   ws.on('close',()=>{
     const rm=ws.room;if(!rm)return;
     rm.clients.delete(ws);
-    rm.pieces.forEach((p,i)=>{if(p.h===ws.id){p.h=null;bcast(rm,{t:'drop',id:i,x:p.x,y:p.y,l:0})}});
-    bcast(rm,{t:'players',n:rm.clients.size});
+    release(rm,ws.id);
+    bcast(rm,players(rm));
     if(!rm.clients.size)rm.timer=setTimeout(()=>delete rooms[rm.id],3600e3);
   });
 });
+// bağlantıyı canlı tut, ölü bağlantıları temizle
+setInterval(()=>wss.clients.forEach(c=>{
+  if(!c.alive)return c.terminate();
+  c.alive=false;c.ping();
+}),25000);
 server.listen(process.env.PORT||3000,()=>console.log('http://localhost:3000'));
